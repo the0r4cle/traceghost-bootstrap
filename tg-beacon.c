@@ -39,6 +39,8 @@ typedef struct {
     int    hello_port;
     int    probe_port;
     int    sport;
+    int    protos;      // TG_P_* mask
+    int    icmp_id;
     double rate;        // HELLO packets per second; 0 = unlimited
     double interval;    // pause between full range sweeps, seconds
     double timeout;     // total run time, seconds; 0 = forever
@@ -63,10 +65,12 @@ static void print_usage(FILE *f) {
         "                          (required; single IP or CIDR, e.g. 1.2.3.0/24)\n"
         "  -i, --iface <name>      capture interface (default: all interfaces)\n"
         "  -k, --key-file <file>   shared HMAC key file (default: psk.hex)\n"
-        "      --hello-port <p>    broker HELLO UDP port        (default: 44444)\n"
-        "      --probe-port <p>    local PROBE UDP port          (default: 44445)\n"
-        "      --sport <p>         spoofed UDP source port      (default: 443)\n"
-        "      --rate <pps>        HELLO send rate, 0=unlimited (default: 500)\n"
+        "      --hello-port <p>    broker HELLO UDP/TCP port    (default: 44444)\n"
+        "      --probe-port <p>    local PROBE UDP/TCP port      (default: 44445)\n"
+        "      --sport <p>         spoofed UDP/TCP source port   (default: 443)\n"
+        "  -p, --proto <list>      protocols: udp,tcp,icmp / all (default: all)\n"
+        "      --icmp-id <n>       ICMP echo identifier        (default: 0x5447)\n"
+        "      --rate <pps>        HELLO packets/sec, 0=unlimited (default: 500)\n"
         "      --interval <secs>   pause between range sweeps   (default: 1.0)\n"
         "      --timeout <secs>    collect for this long; 0=forever (default: 60)\n"
         "      --max-skew <secs>   allowed timestamp skew       (default: 300)\n"
@@ -94,6 +98,8 @@ static int parse_cli(int argc, char **argv, BeaconOpts *cfg) {
         { "timeout",    required_argument, 0, 1007 },
         { "max-skew",   required_argument, 0, 1008 },
         { "once",       no_argument,       0, 1009 },
+        { "icmp-id",    required_argument, 0, 1010 },
+        { "proto",      required_argument, 0, 'p' },
         { "verbose",    no_argument,       0, 'v' },
         { "help",       no_argument,       0, 'h' },
         { 0, 0, 0, 0 },
@@ -101,12 +107,22 @@ static int parse_cli(int argc, char **argv, BeaconOpts *cfg) {
 
     optind = 1;
     int ch;
-    while ((ch = getopt_long(argc, argv, "b:r:i:k:vh", opts, NULL)) != -1) {
+    while ((ch = getopt_long(argc, argv, "b:r:i:k:p:vh", opts, NULL)) != -1) {
         switch (ch) {
             case 'b': strncpy(cfg->broker_ip, optarg, sizeof(cfg->broker_ip) - 1); break;
             case 'r': strncpy(cfg->real_ip, optarg, sizeof(cfg->real_ip) - 1); break;
             case 'i': strncpy(cfg->iface, optarg, sizeof(cfg->iface) - 1); break;
             case 'k': strncpy(cfg->key_file, optarg, sizeof(cfg->key_file) - 1); break;
+            case 'p': {
+                int m = parse_proto_mask(optarg);
+                if (m < 0) {
+                    fprintf(stderr, "[!] bad --proto '%s' (use udp,tcp,icmp or all)\n", optarg);
+                    return -1;
+                }
+                cfg->protos = m;
+                break;
+            }
+            case 1010: cfg->icmp_id = (int) strtol(optarg, NULL, 0); break;
             case 'v': cfg->verbose = 1; break;
             case 'h': print_usage(stdout); exit(0);
             case 1001: {
@@ -146,6 +162,8 @@ int main(int argc, char **argv) {
     cfg.hello_port = 44444;
     cfg.probe_port = 44445;
     cfg.sport = 443;
+    cfg.protos = TG_P_ALL;
+    cfg.icmp_id = 0x5447;
     cfg.rate = 500.0;
     cfg.interval = 1.0;
     cfg.timeout = 60.0;
@@ -180,6 +198,9 @@ int main(int argc, char **argv) {
     if (cfg.rate < 0) { fprintf(stderr, "[!] --rate must be >= 0\n"); return 1; }
     if (cfg.interval < 0) { fprintf(stderr, "[!] --interval must be >= 0\n"); return 1; }
     if (cfg.timeout < 0) { fprintf(stderr, "[!] --timeout must be >= 0\n"); return 1; }
+    if (cfg.icmp_id < 0 || cfg.icmp_id > 65535) {
+        fprintf(stderr, "[!] --icmp-id must be 0..65535\n"); return 1;
+    }
 
     uint8_t key[64];
     size_t keylen = 0;
@@ -203,13 +224,14 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sigint);
 
     if (cfg.verbose) {
-        char rs[INET_ADDRSTRLEN];
+        char rs[INET_ADDRSTRLEN], ps[64];
+        proto_mask_str(cfg.protos, ps, sizeof(ps));
         fprintf(stderr, "[*] tg-beacon starting\n");
         fprintf(stderr, "[*] real %s  broker %s:%d  HELLO sources %zu  PROBE listen udp/%d\n",
                 fmt_ip(real_ip, rs, sizeof(rs)), cfg.broker_ip, cfg.hello_port,
                 cfg.ranges.n, cfg.probe_port);
-        fprintf(stderr, "[*] rate %.0f pps, interval %.2fs, timeout %.0fs, iface=%s\n",
-                cfg.rate, cfg.interval, cfg.timeout,
+        fprintf(stderr, "[*] protocols %s  icmp_id 0x%x  rate %.0f pps  interval %.2fs  timeout %.0fs  iface=%s\n",
+                ps, cfg.icmp_id, cfg.rate, cfg.interval, cfg.timeout,
                 cfg.iface[0] ? cfg.iface : "any");
         if (cfg.ranges.n <= 8) {
             for (size_t i = 0; i < cfg.ranges.n; i++) {
@@ -239,19 +261,42 @@ int main(int argc, char **argv) {
             struct tg_msg msg;
             tg_msg_build(&msg, TG_TYPE_HELLO, real_ip, src,
                          (uint64_t) time(NULL), rand_u64(), key, keylen);
-            int sent = send_spoof_udp(raw_fd, src, broker_ip,
-                                      (uint16_t) cfg.sport,
-                                      (uint16_t) cfg.hello_port,
-                                      &msg, sizeof(msg));
-            if (sent < 0) {
-                if (cfg.verbose) perror("send HELLO");
-            } else if (cfg.verbose) {
-                char ss[INET_ADDRSTRLEN], bs[INET_ADDRSTRLEN];
-                fprintf(stderr, "[*] sent HELLO src %s:%d -> %s:%d (%d bytes)\n",
-                        fmt_ip(src, ss, sizeof(ss)), cfg.sport,
-                        fmt_ip(broker_ip, bs, sizeof(bs)), cfg.hello_port, sent);
+
+            static const int proto_bits[3] = { TG_P_UDP, TG_P_TCP, TG_P_ICMP };
+            static const char *proto_names[3] = { "udp", "tcp", "icmp" };
+            for (int pi = 0; pi < 3; pi++) {
+                if (!(cfg.protos & proto_bits[pi])) continue;
+                int sent = send_spoof_packet(raw_fd, proto_bits[pi],
+                                             src, broker_ip,
+                                             (uint16_t) cfg.sport,
+                                             (uint16_t) cfg.hello_port,
+                                             (uint16_t) cfg.icmp_id,
+                                             &msg, sizeof(msg));
+                if (sent < 0) {
+                    if (cfg.verbose) {
+                        char ss[INET_ADDRSTRLEN], bs[INET_ADDRSTRLEN];
+                        fprintf(stderr, "[!] send HELLO via %s %s -> %s failed: %s\n",
+                                proto_names[pi],
+                                fmt_ip(src, ss, sizeof(ss)),
+                                fmt_ip(broker_ip, bs, sizeof(bs)),
+                                strerror(errno));
+                    }
+                } else if (cfg.verbose) {
+                    char ss[INET_ADDRSTRLEN], bs[INET_ADDRSTRLEN];
+                    if (proto_bits[pi] == TG_P_ICMP) {
+                        fprintf(stderr, "[*] sent HELLO via icmp src %s -> %s (%d bytes)\n",
+                                fmt_ip(src, ss, sizeof(ss)),
+                                fmt_ip(broker_ip, bs, sizeof(bs)), sent);
+                    } else {
+                        fprintf(stderr, "[*] sent HELLO via %s src %s:%d -> %s:%d (%d bytes)\n",
+                                proto_names[pi],
+                                fmt_ip(src, ss, sizeof(ss)), cfg.sport,
+                                fmt_ip(broker_ip, bs, sizeof(bs)), cfg.hello_port, sent);
+                    }
+                }
+                if (cfg.rate > 0) sleep_seconds(1.0 / cfg.rate);
             }
-            next_send = now + (cfg.rate > 0 ? 1.0 / cfg.rate : 0.0);
+            next_send = mono_now();
         }
 
         double now2 = mono_now();
@@ -291,9 +336,19 @@ int main(int argc, char **argv) {
             }
             if (sll.sll_pkttype == PACKET_OUTGOING) continue;
 
-            struct udp_view v;
-            if (parse_frame_udp(buf, (size_t) n, &v) != 0) continue;
-            if (v.dport != cfg.probe_port) continue;
+            struct pkt_view v;
+            if (parse_frame_packet(buf, (size_t) n, &v) != 0) continue;
+            int matches = 0;
+            if (v.ip_proto == 17) {
+                matches = (cfg.protos & TG_P_UDP) && v.dport == cfg.probe_port;
+            } else if (v.ip_proto == 6) {
+                matches = (cfg.protos & TG_P_TCP) && (v.tcp_flags & 0x02) &&
+                          v.dport == cfg.probe_port;
+            } else if (v.ip_proto == 1) {
+                matches = (cfg.protos & TG_P_ICMP) && v.icmp_type == 8 &&
+                          (cfg.icmp_id == 0 || v.icmp_id == (uint16_t) cfg.icmp_id);
+            }
+            if (!matches) continue;
             if (v.payload_len != sizeof(struct tg_msg)) continue;
 
             struct tg_msg msg;
@@ -311,6 +366,12 @@ int main(int argc, char **argv) {
             if (!is_plausible_unicast(msg.src_spoof_ip)) {
                 if (cfg.verbose) fprintf(stderr, "[~] rejected non-unicast PROBE source\n");
                 continue;
+            }
+            if (cfg.verbose) {
+                char src[INET_ADDRSTRLEN];
+                fprintf(stderr, "[*] verified PROBE via %s from %s\n",
+                        ip_proto_name(v.ip_proto),
+                        fmt_ip(msg.src_spoof_ip, src, sizeof(src)));
             }
 
             if (tg_seen_add(seen, TG_SEEN_CAP, real_ip, msg.src_spoof_ip)) {

@@ -8,6 +8,11 @@ Each node tries a range of spoofed source addresses and accepts the other
 side's packets based only on the authenticated packet content. Each node prints
 `REAL_IP SPOOFED_IP` for the source spoofs it actually observes.
 
+**Protocols:** UDP, TCP SYN, and ICMP Echo are all supported and can run
+simultaneously (default `--proto all`). Both sides accept the same
+repeatable `--proto` selector, so you can test `udp`, `tcp`, `icmp`, any
+combination, or all three at once.
+
 ## Flow
 
 ```
@@ -15,6 +20,7 @@ Iran beacon (real R)                              Outside broker (NL)
   HELLO  src = A1..An (candidate egress spoofs) ---->  accept by HMAC/content
          dst = broker                                  print:  R A_i
          payload: real_ip=R, src_spoof=A_i
+         encapsulated over udp, tcp-syn, and/or icmp
                                                               |
   PROBE  dst = R:44445                  <-------------  src = G1..Gm (candidate ingress spoofs)
          payload: real_ip=R, src_spoof=G_j            print:  R G_j
@@ -34,16 +40,32 @@ Iran beacon (real R)                              Outside broker (NL)
   `R G_j`, which tells you which ingress spoof actually reached Iran.
 - Both sides keep scanning ranges and printing newly observed pairs.
 
+## Protocol modes
+
+For each candidate source IP, the sender emits one authenticated message per
+selected protocol. The receiver accepts the message if its protocol is enabled
+and its content validates. Both sides should use overlapping `--proto` values.
+
+| Mode | `--proto` | Wire encapsulation |
+|---|---|---|
+| UDP | `udp` | IPv4 proto 17, `sport=443` (default) -> `hello_port` / `probe_port` |
+| TCP SYN | `tcp` | IPv4 proto 6, SYN flag, 20-byte TCP header + 68-byte auth payload after it |
+| ICMP | `icmp` | IPv4 proto 1, ICMP Echo Request (type 8) with `--icmp-id` (default `0x5447`) and 68-byte payload |
+
+TCP mode is a single SYN packet carrying the authenticated payload; there is
+no TCP handshake. ICMP mode uses Echo Requests, so the target kernel may emit
+normal Echo Replies to the spoofed source — that traffic is outside this tool.
+
 ## Nodes
 
 | Binary | Where | Role |
 |---|---|---|
-| `tg-beacon` | Iran-side VPS | Sweeps HELLO source candidates from `--range`; accepts and prints every valid PROBE pair from any source. |
-| `tg-broker` | Outside VPS (e.g. Netherlands) | Accepts valid HELLO by content, prints `R A_i`, then sweeps PROBE source candidates from `--range` toward `R`. |
+| `tg-beacon` | Iran-side VPS | Sweeps HELLO source candidates from `--range`; accepts and prints every valid PROBE pair from any source, over any enabled protocol. |
+| `tg-broker` | Outside VPS (e.g. Netherlands) | Accepts valid HELLO by content, prints `R A_i`, then sweeps PROBE source candidates from `--range` toward `R`, over every enabled protocol. |
 
 ## Wire protocol
 
-Every packet is a 68-byte UDP payload:
+Every authenticated payload is 68 bytes:
 
 ```
 magic[8] = "TGBOOT03"
@@ -118,10 +140,9 @@ On the outside broker (Netherlands VPS):
 sudo ./tg-broker \
     --range 140.82.112.0/20 \
     --range 140.82.113.0/24 \
+    --proto all \
     --key-file psk.hex
 ```
-
-On the Iran-side node:
 
 ```bash
 sudo ./tg-beacon \
@@ -129,8 +150,15 @@ sudo ./tg-beacon \
     --real-ip 203.0.113.20 \
     --range <ARVAN_CDN_CIDR> \
     --range <ARVAN_CDN_CIDR_2> \
+    --proto all \
     --key-file psk.hex
 ```
+
+`--proto all` is the default and sends UDP, TCP SYN, and ICMP for every
+candidate. Use `--proto udp`, `--proto tcp`, `--proto icmp`, or a comma list
+such as `--proto tcp,icmp` on both sides to restrict the test (for example if
+UDP is blocked during a shutdown). Both sides must enable overlapping
+protocols and use the same `--icmp-id` for ICMP.
 
 Replace the example addresses/ranges with your broker and Iran VPS addresses
 and the actual candidate ranges you want to test. `--range` is repeatable and
@@ -159,10 +187,12 @@ Example output:
 | `--broker <ip>` | required | Broker IPv4 address |
 | `--real-ip <ip>` | route lookup | Iran node's real IPv4 |
 | `--range <ip/cidr>` | required, repeatable | Candidate HELLO source spoofs |
-| `--hello-port <p>` | 44444 | Broker HELLO UDP port |
-| `--probe-port <p>` | 44445 | Local PROBE capture port |
-| `--sport <p>` | 443 | Spoofed UDP source port |
-| `--rate <pps>` | 500 | HELLO send rate; 0 = unlimited |
+| `--proto <list>` / `-p` | `all` | Protocols: `udp,tcp,icmp` or `all` |
+| `--icmp-id <n>` | `0x5447` | ICMP Echo identifier |
+| `--hello-port <p>` | 44444 | Broker HELLO UDP/TCP port |
+| `--probe-port <p>` | 44445 | Local PROBE UDP/TCP port |
+| `--sport <p>` | 443 | Spoofed UDP/TCP source port |
+| `--rate <pps>` | 500 | HELLO packet rate across protocols; 0 = unlimited |
 | `--interval <secs>` | 1.0 | Pause between full range sweeps |
 | `--timeout <secs>` | 60 | Collect for this long; 0 = forever |
 | `--once` | off | Exit after the first verified pair |
@@ -180,10 +210,12 @@ Ctrl+C. `--once` restores first-hit exit.
 | Option | Default | Meaning |
 |---|---|---|
 | `--range <ip/cidr>` | required, repeatable | Candidate PROBE source spoofs |
-| `--hello-port <p>` | 44444 | HELLO receive port |
-| `--probe-port <p>` | 44445 | PROBE destination port |
-| `--sport <p>` | 443 | Spoofed UDP source port |
-| `--rate <pps>` | 500 | PROBE send rate; 0 = unlimited |
+| `--proto <list>` / `-p` | `all` | Protocols: `udp,tcp,icmp` or `all` |
+| `--icmp-id <n>` | `0x5447` | ICMP Echo identifier |
+| `--hello-port <p>` | 44444 | HELLO receive UDP/TCP port |
+| `--probe-port <p>` | 44445 | PROBE destination UDP/TCP port |
+| `--sport <p>` | 443 | Spoofed UDP/TCP source port |
+| `--rate <pps>` | 500 | PROBE packet rate across protocols; 0 = unlimited |
 | `--probe-count <n>` | 1 | PROBEs per candidate per sweep |
 | `--min-interval-ms <ms>` | 1000 | Min time between sweeps for same real IP |
 | `--timeout <secs>` | 0 (forever) | Auto-exit after this long |
@@ -200,9 +232,11 @@ many HELLOs arrive. Use `--timeout` to stop it automatically, or Ctrl+C.
 ## Ports and filtering
 
 Defaults are `hello_port = 44444`, `probe_port = 44445`, spoofed source port
-`sport = 443`. If the shutdown also filters ports, set `hello_port` and
-`probe_port` to a port that is permitted (for example `443` on both sides).
-All traffic is UDP/IPv4. There is no TCP mode yet.
+`sport = 443`. UDP and TCP SYN modes use these ports; ICMP mode has no ports
+and instead uses `--icmp-id` (default `0x5447`). If the shutdown also filters
+ports, set `hello_port` and `probe_port` to a port that is permitted (for
+example `443` on both sides). Both nodes must use matching ports and
+`--icmp-id`.
 
 ## Testing locally
 
@@ -212,17 +246,28 @@ The protocol and crypto tests need no privileges:
 make test
 ```
 
-A full end-to-end loopback test (adds 10.99.0.1/10.99.0.2 to `lo`, scans two
-HELLO source candidates and a `/30` PROBE source CIDR, and checks wrong-key
-rejection) needs root:
+The tests cover SHA-256/HMAC vectors, message validation and replayed/tampered
+packets, protocol-list parsing, UDP/TCP/ICMP packet building with checksum
+verification and capture parsing.
+
+A full end-to-end loopback test needs root:
 
 ```bash
 sudo bash tests/loopback_test.sh
 ```
 
+It adds `10.99.0.1`/`10.99.0.2` to `lo`, scans two HELLO source candidates
+against a `/30` PROBE CIDR with all three protocols at once, checks
+`--proto tcp`-only selection, and checks wrong-key rejection.
+
 ## Current limitations
 
-- Only UDP/IPv4; payload is 68 bytes, no fragmentation handling.
+- UDP, TCP SYN, and ICMP Echo are supported; payload is 68 bytes, no
+  fragmentation handling.
+- TCP mode uses a SYN packet carrying the payload after the 20-byte TCP header
+  (no handshake). Some middleboxes may drop or rewrite such packets.
+- ICMP mode uses Echo Request type 8; the destination kernel may emit normal
+  Echo Replies to spoofed sources.
 - Candidate ranges are capped at 262,144 addresses per process.
 - HMAC-SHA256 uses a pre-shared key on both nodes; it is authentication, not a
   public-key signature.

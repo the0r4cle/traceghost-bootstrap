@@ -1,4 +1,4 @@
-// common.h — raw IPv4/UDP helpers and AF_PACKET capture parsing.
+// common.h — raw IPv4 UDP/TCP-SYN/ICMP helpers and AF_PACKET capture parsing.
 #ifndef TG_BOOT_COMMON_H
 #define TG_BOOT_COMMON_H
 
@@ -20,7 +20,7 @@
 #define PACKET_IGNORE_OUTGOING 23
 #endif
 
-// ── IPv4 / UDP header layouts (network-byte-order fields) ────────────────────
+// ── IPv4 / L4 header layouts (network-byte-order fields) ─────────────────────
 struct iphdr_m {
     uint8_t  ihl_ver;
     uint8_t  tos;
@@ -37,6 +37,25 @@ struct iphdr_m {
 struct udphdr_m {
     uint16_t sport, dport, len, check;
 };
+
+struct tcphdr_m {
+    uint16_t sport, dport;
+    uint32_t seq, ack;
+    uint8_t  off;          // data offset in high 4 bits
+    uint8_t  flags;
+    uint16_t window, check, urg;
+};
+
+struct icmphdr_m {
+    uint8_t  type, code;
+    uint16_t check, id, seq;
+};
+
+// Protocol selection mask (distinct from IP protocol numbers).
+#define TG_P_UDP  1
+#define TG_P_TCP  2
+#define TG_P_ICMP 4
+#define TG_P_ALL  (TG_P_UDP | TG_P_TCP | TG_P_ICMP)
 
 // ── Internet checksum (RFC 1071) ─────────────────────────────────────────────
 static inline uint16_t csum(const void *data, int len) {
@@ -132,6 +151,44 @@ static inline const char *fmt_ip(uint32_t addr, char *buf, size_t buflen) {
     return buf;
 }
 
+// Parses "udp,tcp,icmp" / "all". Returns a TG_P_* mask or -1 on error.
+static inline int parse_proto_mask(const char *s) {
+    if (!s || !*s) return -1;
+    char buf[128];
+    strncpy(buf, s, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    int mask = 0;
+    int any = 0;
+    for (char *tok = strtok(buf, ",+ "); tok; tok = strtok(NULL, ",+ ")) {
+        for (char *p = tok; *p; p++)
+            if (*p >= 'A' && *p <= 'Z') *p = (char) (*p - 'A' + 'a');
+        if      (!strcmp(tok, "udp"))  { mask |= TG_P_UDP;  any = 1; }
+        else if (!strcmp(tok, "tcp"))  { mask |= TG_P_TCP;  any = 1; }
+        else if (!strcmp(tok, "icmp")) { mask |= TG_P_ICMP; any = 1; }
+        else if (!strcmp(tok, "all"))  { mask |= TG_P_ALL;  any = 1; }
+        else return -1;
+    }
+    return any ? mask : -1;
+}
+
+static inline void proto_mask_str(int mask, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    if (mask & TG_P_UDP)  strncat(out, "udp",  cap - strlen(out) - 1);
+    if (mask & TG_P_TCP)  { if (out[0]) strncat(out, ",", cap - strlen(out) - 1);
+                            strncat(out, "tcp", cap - strlen(out) - 1); }
+    if (mask & TG_P_ICMP) { if (out[0]) strncat(out, ",", cap - strlen(out) - 1);
+                            strncat(out, "icmp", cap - strlen(out) - 1); }
+    if (!out[0]) snprintf(out, cap, "none");
+}
+
+static inline const char *ip_proto_name(uint8_t proto) {
+    if (proto == 17) return "udp";
+    if (proto == 6)  return "tcp";
+    if (proto == 1)  return "icmp";
+    return "?";
+}
+
 // Best-effort source address the kernel would use to reach `dst`.
 static inline int route_source_ip(uint32_t dst, int port, char *out, size_t outlen) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -198,12 +255,83 @@ static inline int build_udp_packet(uint8_t *buf, size_t cap,
     return (int) total;
 }
 
-static inline int send_spoof_udp(int raw_fd, uint32_t saddr, uint32_t daddr,
-                                 uint16_t sport, uint16_t dport,
-                                 const void *payload, size_t plen) {
+static inline int build_tcp_syn_packet(uint8_t *buf, size_t cap,
+                                       uint32_t saddr, uint32_t daddr,
+                                       uint16_t sport, uint16_t dport,
+                                       const void *payload, size_t plen) {
+    size_t total = sizeof(struct iphdr_m) + sizeof(struct tcphdr_m) + plen;
+    if (total > cap || total > 65535) return -1;
+
+    struct iphdr_m  *ip  = (struct iphdr_m *) buf;
+    struct tcphdr_m *tcp = (struct tcphdr_m *) (buf + sizeof(*ip));
+    uint8_t         *data = buf + sizeof(*ip) + sizeof(*tcp);
+    memset(tcp, 0, sizeof(*tcp));
+    if (plen) memcpy(data, payload, plen);
+
+    tcp->sport  = htons(sport);
+    tcp->dport  = htons(dport);
+    tcp->seq    = htonl((uint32_t) rand_u64());
+    tcp->ack    = 0;
+    tcp->off    = (5 << 4);       // 20-byte TCP header, payload follows
+    tcp->flags  = 0x02;           // SYN (with authenticated payload)
+    tcp->window = htons(8192);
+    tcp->urg    = 0;
+    tcp->check  = 0;
+    int l4len = (int) (sizeof(*tcp) + plen);
+    tcp->check  = l4_csum(saddr, daddr, 6, tcp, l4len);
+
+    fill_ip(ip, saddr, daddr, 6, (uint16_t) total,
+            (uint16_t) (rand_u64() & 0xffff));
+    return (int) total;
+}
+
+static inline int build_icmp_echo_packet(uint8_t *buf, size_t cap,
+                                         uint32_t saddr, uint32_t daddr,
+                                         uint16_t icmp_id,
+                                         const void *payload, size_t plen) {
+    size_t total = sizeof(struct iphdr_m) + sizeof(struct icmphdr_m) + plen;
+    if (total > cap || total > 65535) return -1;
+
+    struct iphdr_m   *ip   = (struct iphdr_m *) buf;
+    struct icmphdr_m *icmp = (struct icmphdr_m *) (buf + sizeof(*ip));
+    uint8_t          *data = buf + sizeof(*ip) + sizeof(*icmp);
+    icmp->type  = 8;              // echo request
+    icmp->code  = 0;
+    icmp->id    = htons(icmp_id);
+    icmp->seq   = htons(1);
+    icmp->check = 0;
+    if (plen) memcpy(data, payload, plen);
+    int l4len = (int) (sizeof(*icmp) + plen);
+    icmp->check = csum(icmp, l4len);
+
+    fill_ip(ip, saddr, daddr, 1, (uint16_t) total,
+            (uint16_t) (rand_u64() & 0xffff));
+    return (int) total;
+}
+
+// proto is one of TG_P_UDP / TG_P_TCP / TG_P_ICMP.
+static inline int build_packet(uint8_t *buf, size_t cap, int proto,
+                               uint32_t saddr, uint32_t daddr,
+                               uint16_t sport, uint16_t dport,
+                               uint16_t icmp_id,
+                               const void *payload, size_t plen) {
+    if (proto == TG_P_UDP)
+        return build_udp_packet(buf, cap, saddr, daddr, sport, dport, payload, plen);
+    if (proto == TG_P_TCP)
+        return build_tcp_syn_packet(buf, cap, saddr, daddr, sport, dport, payload, plen);
+    if (proto == TG_P_ICMP)
+        return build_icmp_echo_packet(buf, cap, saddr, daddr, icmp_id, payload, plen);
+    return -1;
+}
+
+static inline int send_spoof_packet(int raw_fd, int proto,
+                                    uint32_t saddr, uint32_t daddr,
+                                    uint16_t sport, uint16_t dport,
+                                    uint16_t icmp_id,
+                                    const void *payload, size_t plen) {
     uint8_t pkt[1500];
-    int n = build_udp_packet(pkt, sizeof(pkt), saddr, daddr, sport, dport,
-                             payload, plen);
+    int n = build_packet(pkt, sizeof(pkt), proto, saddr, daddr, sport, dport,
+                         icmp_id, payload, plen);
     if (n < 0) return -1;
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
@@ -232,11 +360,15 @@ static inline int open_capture(const char *iface, long rcvbuf) {
     return fd;
 }
 
-struct udp_view {
+struct pkt_view {
+    uint8_t  ip_proto;      // 6 TCP, 17 UDP, 1 ICMP
     uint32_t src_ip;        // network order
     uint32_t dst_ip;        // network order
-    uint16_t sport;         // host order
-    uint16_t dport;         // host order
+    uint16_t sport;         // host order (0 for ICMP)
+    uint16_t dport;         // host order (0 for ICMP)
+    uint8_t  tcp_flags;     // valid when ip_proto == 6
+    uint8_t  icmp_type;     // valid when ip_proto == 1
+    uint16_t icmp_id;       // host order, valid when ip_proto == 1
     const uint8_t *payload;
     size_t payload_len;
 };
@@ -353,9 +485,11 @@ static inline int tg_seen_add(TgSeenPair *set, size_t cap, uint32_t a, uint32_t 
     return 0;
 }
 
-// Parses an Ethernet frame (with optional 802.1Q/802.1ad tags) containing IPv4/UDP.
-static inline int parse_frame_udp(const uint8_t *buf, size_t len,
-                                  struct udp_view *v) {
+// Parses an Ethernet frame (with optional 802.1Q/802.1ad tags) containing
+// IPv4 + UDP, TCP, or ICMP. Returns 0 and fills `v` when supported.
+static inline int parse_frame_packet(const uint8_t *buf, size_t len,
+                                     struct pkt_view *v) {
+    memset(v, 0, sizeof(*v));
     if (len < 14) return -1;
     size_t off = 12;
     uint16_t ethertype = (uint16_t) ((buf[off] << 8) | buf[off + 1]);
@@ -373,29 +507,50 @@ static inline int parse_frame_udp(const uint8_t *buf, size_t len,
     const uint8_t *ip = buf + off;
     if ((ip[0] >> 4) != 4) return -1;
     size_t ihl = (size_t) (ip[0] & 0x0f) * 4;
-    if (ihl < 20 || len < off + ihl + 8) return -1;
-    if (ip[9] != 17) return -1;
+    if (ihl < 20 || len < off + ihl) return -1;
 
+    uint8_t ip_proto = ip[9];
     uint16_t tot_len = (uint16_t) ((ip[2] << 8) | ip[3]);
-    if (tot_len < ihl + 8) return -1;
+    if (tot_len < ihl) return -1;
     size_t captured_ip = len - off;
     if (captured_ip > tot_len) captured_ip = tot_len;
+    size_t l4len = captured_ip - ihl;
+    const uint8_t *l4 = ip + ihl;
 
-    const uint8_t *udp = ip + ihl;
-    uint16_t udp_len = (uint16_t) ((udp[4] << 8) | udp[5]);
-    if (udp_len < 8) return -1;
-    if ((size_t) udp_len > tot_len - ihl) return -1;
-
-    size_t available = captured_ip - ihl;
-    if (available > udp_len) available = udp_len;
-
+    v->ip_proto = ip_proto;
     memcpy(&v->src_ip, ip + 12, 4);
     memcpy(&v->dst_ip, ip + 16, 4);
-    v->sport = (uint16_t) ((udp[0] << 8) | udp[1]);
-    v->dport = (uint16_t) ((udp[2] << 8) | udp[3]);
-    v->payload = udp + 8;
-    v->payload_len = available - 8;
-    return 0;
+
+    if (ip_proto == 17) {                       // UDP
+        if (l4len < 8) return -1;
+        uint16_t ulen = (uint16_t) ((l4[4] << 8) | l4[5]);
+        if (ulen < 8 || (size_t) ulen > l4len) return -1;
+        v->sport = (uint16_t) ((l4[0] << 8) | l4[1]);
+        v->dport = (uint16_t) ((l4[2] << 8) | l4[3]);
+        v->payload = l4 + 8;
+        v->payload_len = (size_t) ulen - 8;
+        return 0;
+    }
+    if (ip_proto == 6) {                        // TCP
+        if (l4len < 20) return -1;
+        size_t hlen = (size_t) (l4[12] >> 4) * 4;
+        if (hlen < 20 || hlen > l4len) return -1;
+        v->sport = (uint16_t) ((l4[0] << 8) | l4[1]);
+        v->dport = (uint16_t) ((l4[2] << 8) | l4[3]);
+        v->tcp_flags = l4[13];
+        v->payload = l4 + hlen;
+        v->payload_len = l4len - hlen;
+        return 0;
+    }
+    if (ip_proto == 1) {                        // ICMP
+        if (l4len < 8) return -1;
+        v->icmp_type = l4[0];
+        v->icmp_id = (uint16_t) ((l4[4] << 8) | l4[5]);
+        v->payload = l4 + 8;
+        v->payload_len = l4len - 8;
+        return 0;
+    }
+    return -1;
 }
 
 #endif

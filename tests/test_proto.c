@@ -19,6 +19,15 @@ static void to_hex(const uint8_t *b, size_t n, char *out) {
     out[n * 2] = 0;
 }
 
+static int wrap_eth(const uint8_t *ip, int iplen, uint8_t *frame, size_t cap) {
+    if ((size_t) iplen + 14 > cap) return -1;
+    memset(frame, 0, 14);
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    memcpy(frame + 14, ip, (size_t) iplen);
+    return iplen + 14;
+}
+
 int main(void) {
     uint8_t d[32];
     char hex[65];
@@ -45,6 +54,7 @@ int main(void) {
 
     const uint8_t key[] = "0123456789abcdef0123456789abcdef";
     uint32_t real_ip = inet_addr("203.0.113.20");
+    uint32_t broker_ip = inet_addr("198.51.100.10");
     uint32_t hello_spoof = inet_addr("198.51.100.77");    // egress candidate
     uint32_t probe_spoof = inet_addr("140.82.112.3");     // ingress candidate
 
@@ -105,6 +115,55 @@ int main(void) {
     check(tg_msg_verify(&p2, key, sizeof(key) - 1, TG_TYPE_PROBE, real_ip,
                         other_probe_spoof, 1700000000, 60, &why) == 0,
           "PROBE from another valid source accepted (no source pinning)");
+
+    // Protocol selection parsing.
+    check(parse_proto_mask("udp") == TG_P_UDP, "proto parser: udp");
+    check(parse_proto_mask("udp,tcp,icmp") == TG_P_ALL, "proto parser: all three");
+    check(parse_proto_mask("all") == TG_P_ALL, "proto parser: all keyword");
+    check(parse_proto_mask("TCP, ICMP") == (TG_P_TCP | TG_P_ICMP),
+          "proto parser: uppercase/spaces");
+    check(parse_proto_mask("bogus") == -1, "proto parser: rejects unknown");
+
+    // Packet builders + capture parser round-trip for UDP, TCP SYN, ICMP.
+    uint32_t src = hello_spoof, dst = broker_ip;
+    uint8_t ipbuf[256], frame[512];
+    struct pkt_view v;
+
+    int n = build_packet(ipbuf, sizeof(ipbuf), TG_P_UDP, src, dst,
+                         443, 44444, 0x5447, &m, sizeof(m));
+    check(n == 20 + 8 + 68, "UDP packet length");
+    check(csum(ipbuf, 20) == 0, "UDP IP checksum valid");
+    check(l4_csum(src, dst, 17, ipbuf + 20, n - 20) == 0, "UDP checksum valid");
+    int flen = wrap_eth(ipbuf, n, frame, sizeof(frame));
+    check(parse_frame_packet(frame, (size_t) flen, &v) == 0 &&
+          v.ip_proto == 17 && v.sport == 443 && v.dport == 44444 &&
+          v.payload_len == sizeof(m) && !memcmp(v.payload, &m, sizeof(m)),
+          "UDP frame parsed with payload");
+
+    memset(ipbuf, 0, sizeof(ipbuf));
+    n = build_packet(ipbuf, sizeof(ipbuf), TG_P_TCP, src, dst,
+                     443, 44445, 0x5447, &m, sizeof(m));
+    check(n == 20 + 20 + 68, "TCP SYN packet length");
+    check(csum(ipbuf, 20) == 0, "TCP IP checksum valid");
+    check(l4_csum(src, dst, 6, ipbuf + 20, n - 20) == 0, "TCP checksum valid");
+    flen = wrap_eth(ipbuf, n, frame, sizeof(frame));
+    check(parse_frame_packet(frame, (size_t) flen, &v) == 0 &&
+          v.ip_proto == 6 && (v.tcp_flags & 0x02) &&
+          v.sport == 443 && v.dport == 44445 &&
+          v.payload_len == sizeof(m) && !memcmp(v.payload, &m, sizeof(m)),
+          "TCP SYN frame parsed with payload");
+
+    memset(ipbuf, 0, sizeof(ipbuf));
+    n = build_packet(ipbuf, sizeof(ipbuf), TG_P_ICMP, src, dst,
+                     0, 0, 0x5447, &m, sizeof(m));
+    check(n == 20 + 8 + 68, "ICMP packet length");
+    check(csum(ipbuf, 20) == 0, "ICMP IP checksum valid");
+    check(csum(ipbuf + 20, n - 20) == 0, "ICMP checksum valid");
+    flen = wrap_eth(ipbuf, n, frame, sizeof(frame));
+    check(parse_frame_packet(frame, (size_t) flen, &v) == 0 &&
+          v.ip_proto == 1 && v.icmp_type == 8 && v.icmp_id == 0x5447 &&
+          v.payload_len == sizeof(m) && !memcmp(v.payload, &m, sizeof(m)),
+          "ICMP echo frame parsed with payload");
 
     if (failures) {
         printf("%d test(s) failed\n", failures);

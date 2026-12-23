@@ -80,8 +80,44 @@ test "$(wc -l < "$TMP/beacon.out")" -eq 2
 test "$(wc -l < "$TMP/broker.out")" -eq 2
 grep -q "sweeping 2 PROBE source candidates" "$TMP/broker.err"
 grep -q "PROBE source candidates: 2" "$TMP/broker.err"
+for proto in udp tcp icmp; do
+    grep -q "verified HELLO via $proto" "$TMP/broker.err"
+    grep -q "verified PROBE via $proto" "$TMP/beacon.err"
+done
 echo "[PASS] beacon accepted PROBE from both CIDR sources; broker accepted both HELLO sources"
 echo "[PASS] beacon printed $PROBE1 and $PROBE2; broker printed $HELLO1 and $HELLO2"
+echo "[PASS] all three protocols (udp, tcp, icmp) verified in both directions"
+
+echo "[*] single-protocol selection: tcp only"
+timeout 8 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \
+    --range 140.82.112.0/30 --proto tcp \
+    --hello-port 44452 --probe-port 44453 --rate 0 --probe-count 1 \
+    --min-interval-ms 100 --timeout 1.5 --verbose \
+    > "$TMP/tcp_broker.out" 2> "$TMP/tcp_broker.err" &
+BPID=$!
+sleep 0.3
+
+timeout 6 ./tg-beacon --iface lo --key-file "$TMP/psk.hex" \
+    --broker 10.99.0.1 --real-ip "$REAL_IP" --range "$HELLO1" --proto tcp \
+    --hello-port 44452 --probe-port 44453 --sport 443 \
+    --rate 0 --interval 0.5 --timeout 1.0 --verbose \
+    > "$TMP/tcp_beacon.out" 2> "$TMP/tcp_beacon.err"
+
+wait "$BPID"
+BPID=""
+
+printf '%s %s\n' "$REAL_IP" "$PROBE1" "$REAL_IP" "$PROBE2" | sort > "$TMP/tcp_expected_beacon"
+printf '%s %s\n' "$REAL_IP" "$HELLO1" > "$TMP/tcp_expected_broker"
+sort "$TMP/tcp_beacon.out" > "$TMP/tcp_beacon.sorted"
+diff -u "$TMP/tcp_expected_beacon" "$TMP/tcp_beacon.sorted"
+diff -u "$TMP/tcp_expected_broker" "$TMP/tcp_broker.out"
+grep -q "verified HELLO via tcp" "$TMP/tcp_broker.err"
+grep -q "verified PROBE via tcp" "$TMP/tcp_beacon.err"
+! grep -q "verified HELLO via udp" "$TMP/tcp_broker.err"
+! grep -q "verified HELLO via icmp" "$TMP/tcp_broker.err"
+! grep -q "verified PROBE via udp" "$TMP/tcp_beacon.err"
+! grep -q "verified PROBE via icmp" "$TMP/tcp_beacon.err"
+echo "[PASS] --proto tcp sent and accepted only TCP SYN packets"
 
 echo "[*] wrong-key rejection"
 timeout 4 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \

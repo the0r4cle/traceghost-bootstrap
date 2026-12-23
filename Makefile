@@ -3,7 +3,7 @@ CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11
 LDFLAGS ?=
 
 BIN  := tg-beacon tg-broker
-HDRS := common.h config.h crypto.h proto.h
+HDRS := common.h crypto.h proto.h
 
 all: $(BIN)
 

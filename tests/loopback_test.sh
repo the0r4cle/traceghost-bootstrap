@@ -39,8 +39,10 @@ fi
 printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > "$TMP/psk.hex"
 printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' > "$TMP/wrong.hex"
 
-HELLO_SPOOF=198.18.0.9          # egress spoof (stand-in for Arvan CDN IP)
-PROBE_SPOOF=140.82.112.3        # inbound spoof (stand-in for GitHub IP)
+HELLO1=198.18.0.9              # egress candidates (stand-in for Arvan CDN)
+HELLO2=198.18.0.10
+PROBE1=140.82.112.1            # 140.82.112.0/30 -> .1, .2 (GitHub stand-in)
+PROBE2=140.82.112.2
 REAL_IP=10.99.0.2
 
 echo "[*] building"
@@ -48,106 +50,64 @@ make >/dev/null
 echo "[*] unit tests"
 make test
 
-echo "[*] happy path (different spoofs per direction)"
-timeout 10 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \
-    --hello-port 44444 --probe-port 44445 --probe-spoof-ip "$PROBE_SPOOF" \
-    --probe-count 2 --probe-interval-ms 30 --min-interval-ms 200 --once \
-    --verbose > "$TMP/broker.out" 2> "$TMP/broker.err" &
+echo "[*] happy path: multiple HELLO sources and multiple PROBE CIDR candidates"
+timeout 12 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \
+    --range 140.82.112.0/30 \
+    --hello-port 44444 --probe-port 44445 --rate 0 --probe-count 1 \
+    --min-interval-ms 100 --timeout 2 --verbose \
+    > "$TMP/broker.out" 2> "$TMP/broker.err" &
 BPID=$!
 sleep 0.3
 
 timeout 6 ./tg-beacon --iface lo --key-file "$TMP/psk.hex" \
     --broker 10.99.0.1 --real-ip "$REAL_IP" \
-    --hello-spoof-ip "$HELLO_SPOOF" --probe-spoof-ip "$PROBE_SPOOF" \
+    --range "$HELLO1" --range "$HELLO2" \
     --hello-port 44444 --probe-port 44445 --sport 443 \
-    --interval 0.4 --timeout 4 --verbose > "$TMP/beacon.out" 2> "$TMP/beacon.err"
+    --rate 0 --interval 0.5 --timeout 1.5 --verbose \
+    > "$TMP/beacon.out" 2> "$TMP/beacon.err"
 
 wait "$BPID"
 BPID=""
 
-echo "$REAL_IP $PROBE_SPOOF" > "$TMP/expected"
-diff -u "$TMP/expected" "$TMP/beacon.out"
-diff -u "$TMP/expected" "$TMP/broker.out"
-test "$(wc -l < "$TMP/beacon.out")" -eq 1
-test "$(wc -l < "$TMP/broker.out")" -eq 1
-grep -q "hello_spoof=$HELLO_SPOOF" "$TMP/broker.err"
-grep -q "requested_probe_spoof=$PROBE_SPOOF" "$TMP/broker.err"
-grep -q "src $HELLO_SPOOF" "$TMP/beacon.err"
-grep -q "request PROBE src $PROBE_SPOOF" "$TMP/beacon.err"
-grep -q "src $PROBE_SPOOF" "$TMP/broker.err"
-echo "[PASS] happy path used $HELLO_SPOOF for HELLO and $PROBE_SPOOF for PROBE, printed $REAL_IP $PROBE_SPOOF"
+printf '%s %s\n' "$REAL_IP" "$PROBE1" "$REAL_IP" "$PROBE2" | sort > "$TMP/expected_beacon"
+printf '%s %s\n' "$REAL_IP" "$HELLO1" "$REAL_IP" "$HELLO2" | sort > "$TMP/expected_broker"
+sort "$TMP/beacon.out" > "$TMP/beacon.sorted"
+sort "$TMP/broker.out" > "$TMP/broker.sorted"
 
-echo "[*] broker uses beacon-requested probe spoof when no override is set"
-timeout 10 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \
-    --hello-port 44448 --probe-port 44449 \
-    --probe-count 1 --probe-interval-ms 30 --min-interval-ms 200 --once \
-    > "$TMP/req_broker.out" 2> "$TMP/req_broker.err" &
-BPID=$!
-sleep 0.3
-
-timeout 6 ./tg-beacon --iface lo --key-file "$TMP/psk.hex" \
-    --broker 10.99.0.1 --real-ip "$REAL_IP" \
-    --hello-spoof-ip "$HELLO_SPOOF" --probe-spoof-ip "$PROBE_SPOOF" \
-    --hello-port 44448 --probe-port 44449 --sport 443 \
-    --interval 0.4 --timeout 4 > "$TMP/req_beacon.out" 2> "$TMP/req_beacon.err"
-
-wait "$BPID"
-BPID=""
-diff -u "$TMP/expected" "$TMP/req_beacon.out"
-diff -u "$TMP/expected" "$TMP/req_broker.out"
-echo "[PASS] broker honored the requested probe_spoof_ip"
-
-echo "[*] beacon rejects a PROBE sent from the wrong spoof IP"
-timeout 4 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \
-    --hello-port 44450 --probe-port 44451 --probe-spoof-ip "$HELLO_SPOOF" \
-    --probe-count 1 --min-interval-ms 200 \
-    > "$TMP/wrongspoof_broker.out" 2> "$TMP/wrongspoof_broker.err" &
-BPID2=$!
-sleep 0.3
-
-set +e
-timeout 5 ./tg-beacon --iface lo --key-file "$TMP/psk.hex" \
-    --broker 10.99.0.1 --real-ip "$REAL_IP" \
-    --hello-spoof-ip "$HELLO_SPOOF" --probe-spoof-ip "$PROBE_SPOOF" \
-    --hello-port 44450 --probe-port 44451 --sport 443 \
-    --interval 0.4 --timeout 1.2 --verbose > "$TMP/wrongspoof_beacon.out" 2> "$TMP/wrongspoof_beacon.err"
-BRC=$?
-set -e
-
-kill "$BPID2" 2>/dev/null || true
-wait "$BPID2" 2>/dev/null || true
-BPID2=""
-
-test "$BRC" -eq 1
-test ! -s "$TMP/wrongspoof_beacon.out"
-test -s "$TMP/wrongspoof_broker.out"   # broker did send from its override
-grep -q "probe_spoof_ip is not the expected source" "$TMP/wrongspoof_beacon.err"
-echo "[PASS] beacon ignored PROBE from wrong spoof and timed out"
+diff -u "$TMP/expected_beacon" "$TMP/beacon.sorted"
+diff -u "$TMP/expected_broker" "$TMP/broker.sorted"
+test "$(wc -l < "$TMP/beacon.out")" -eq 2
+test "$(wc -l < "$TMP/broker.out")" -eq 2
+grep -q "sweeping 2 PROBE source candidates" "$TMP/broker.err"
+grep -q "PROBE source candidates: 2" "$TMP/broker.err"
+echo "[PASS] beacon accepted PROBE from both CIDR sources; broker accepted both HELLO sources"
+echo "[PASS] beacon printed $PROBE1 and $PROBE2; broker printed $HELLO1 and $HELLO2"
 
 echo "[*] wrong-key rejection"
 timeout 4 ./tg-broker --iface lo --key-file "$TMP/psk.hex" \
-    --hello-port 44446 --probe-port 44447 --probe-spoof-ip "$PROBE_SPOOF" \
-    --probe-count 1 --min-interval-ms 200 \
+    --range 140.82.112.0/30 \
+    --hello-port 44446 --probe-port 44447 --rate 0 --probe-count 1 \
+    --min-interval-ms 100 --timeout 1.5 --verbose \
     > "$TMP/bad_broker.out" 2> "$TMP/bad_broker.err" &
 BPID2=$!
 sleep 0.3
 
 set +e
 timeout 5 ./tg-beacon --iface lo --key-file "$TMP/wrong.hex" \
-    --broker 10.99.0.1 --real-ip "$REAL_IP" \
-    --hello-spoof-ip "$HELLO_SPOOF" --probe-spoof-ip "$PROBE_SPOOF" \
+    --broker 10.99.0.1 --real-ip "$REAL_IP" --range "$HELLO1" \
     --hello-port 44446 --probe-port 44447 --sport 443 \
-    --interval 0.4 --timeout 1.2 > "$TMP/bad_beacon.out" 2> "$TMP/bad_beacon.err"
+    --rate 0 --interval 0.5 --timeout 1.0 --verbose \
+    > "$TMP/bad_beacon.out" 2> "$TMP/bad_beacon.err"
 BRC=$?
 set -e
 
-kill "$BPID2" 2>/dev/null || true
 wait "$BPID2" 2>/dev/null || true
 BPID2=""
 
 test "$BRC" -eq 1
 test ! -s "$TMP/bad_beacon.out"
 test ! -s "$TMP/bad_broker.out"
+grep -q "bad HMAC" "$TMP/bad_broker.err"
 echo "[PASS] wrong key produced no output and beacon exited 1"
 
 echo "all loopback tests passed"

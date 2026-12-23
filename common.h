@@ -241,6 +241,118 @@ struct udp_view {
     size_t payload_len;
 };
 
+// ── Candidate IP / CIDR lists ────────────────────────────────────────────────
+#define TG_MAX_TARGETS 262144
+
+typedef struct {
+    uint32_t *ips;
+    size_t n;
+    size_t cap;
+} IpList;
+
+static inline void ip_list_free(IpList *l) {
+    free(l->ips);
+    l->ips = NULL;
+    l->n = l->cap = 0;
+}
+
+static inline int ip_list_reserve(IpList *l, size_t want) {
+    if (want <= l->cap) return 0;
+    size_t cap = l->cap ? l->cap : 256;
+    while (cap < want) cap *= 2;
+    uint32_t *p = (uint32_t *) realloc(l->ips, cap * sizeof(uint32_t));
+    if (!p) return -1;
+    l->ips = p;
+    l->cap = cap;
+    return 0;
+}
+
+// Adds a single IPv4 or a CIDR ("1.2.3.4" or "1.2.3.0/24").
+// Returns 0 on success, -1 bad syntax, -2 too many targets, -3 OOM.
+static inline int ip_list_add_spec(IpList *l, const char *spec) {
+    char buf[128];
+    strncpy(buf, spec, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+
+    int prefix = 32;
+    char *slash = strchr(buf, '/');
+    if (slash) {
+        *slash = 0;
+        char *end = NULL;
+        long p = strtol(slash + 1, &end, 10);
+        if (!end || *end != '\0' || p < 0 || p > 32) return -1;
+        prefix = (int) p;
+    }
+
+    struct in_addr a;
+    if (inet_pton(AF_INET, buf, &a) != 1) return -1;
+    uint32_t host  = ntohl(a.s_addr);
+    uint32_t mask  = prefix == 0 ? 0u : (0xffffffffu << (32 - prefix));
+    uint32_t base  = host & mask;
+    uint64_t count;
+    uint32_t start;
+    if (prefix >= 31) {
+        count = 1ULL << (32 - prefix);
+        start = base;
+    } else {
+        count = (1ULL << (32 - prefix)) - 2;   // skip network + broadcast
+        start = base + 1;
+    }
+    if (count == 0) return -1;
+    if (count > TG_MAX_TARGETS || l->n + count > TG_MAX_TARGETS) return -2;
+    if (ip_list_reserve(l, l->n + (size_t) count) != 0) return -3;
+    for (uint64_t i = 0; i < count; i++)
+        l->ips[l->n++] = htonl(start + (uint32_t) i);
+    return 0;
+}
+
+static inline int cmp_u32_asc(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *) a, y = *(const uint32_t *) b;
+    return (x > y) - (x < y);
+}
+
+static inline void ip_list_sort_unique(IpList *l) {
+    if (l->n < 2) return;
+    qsort(l->ips, l->n, sizeof(uint32_t), cmp_u32_asc);
+    size_t w = 1;
+    for (size_t i = 1; i < l->n; i++) {
+        if (l->ips[i] != l->ips[w - 1]) l->ips[w++] = l->ips[i];
+    }
+    l->n = w;
+}
+
+static inline void sleep_seconds(double s) {
+    if (s <= 0) return;
+    struct timespec ts;
+    ts.tv_sec  = (time_t) s;
+    ts.tv_nsec = (long) ((s - (double) ts.tv_sec) * 1e9);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+}
+
+// ── Small open-addressed set for deduplicating printed pairs ─────────────────
+#define TG_SEEN_CAP 131072
+
+typedef struct {
+    uint32_t a;     // real IP (network order); 0 = empty slot
+    uint32_t b;     // spoof IP (network order)
+} TgSeenPair;
+
+static inline int tg_seen_add(TgSeenPair *set, size_t cap, uint32_t a, uint32_t b) {
+    if (a == 0) a = 1;      // never used as a real address; keeps 0 = empty
+    uint32_t h = (a * 2654435761u) ^ (b * 0x9e3779b1u);
+    size_t i = (size_t) h & (cap - 1);
+    for (size_t n = 0; n < cap; n++) {
+        if (set[i].a == 0) {
+            set[i].a = a;
+            set[i].b = b;
+            return 1;
+        }
+        if (set[i].a == a && set[i].b == b) return 0;
+        i = (i + 1) & (cap - 1);
+    }
+    return 0;
+}
+
 // Parses an Ethernet frame (with optional 802.1Q/802.1ad tags) containing IPv4/UDP.
 static inline int parse_frame_udp(const uint8_t *buf, size_t len,
                                   struct udp_view *v) {

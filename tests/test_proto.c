@@ -45,69 +45,66 @@ int main(void) {
 
     const uint8_t key[] = "0123456789abcdef0123456789abcdef";
     uint32_t real_ip = inet_addr("203.0.113.20");
-    uint32_t hello_spoof = inet_addr("198.51.100.77");    // e.g. Arvan CDN
-    uint32_t probe_spoof = inet_addr("140.82.112.3");     // e.g. GitHub
+    uint32_t hello_spoof = inet_addr("198.51.100.77");    // egress candidate
+    uint32_t probe_spoof = inet_addr("140.82.112.3");     // ingress candidate
 
     struct tg_msg m;
-    tg_msg_build(&m, TG_TYPE_HELLO, real_ip, hello_spoof, probe_spoof,
+    tg_msg_build(&m, TG_TYPE_HELLO, real_ip, hello_spoof,
                  1700000000ULL, 42, key, sizeof(key) - 1);
-    check(sizeof(struct tg_msg) == 72, "message size is 72 bytes");
+    check(sizeof(struct tg_msg) == 68, "message size is 68 bytes");
 
     const char *why = NULL;
-    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0, 0,
+    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0,
                         hello_spoof, 1700000000, 60, &why) == 0,
-          "valid asymmetric HELLO accepted by broker");
-    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_PROBE, 0, 0,
+          "valid HELLO accepted by content");
+    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_PROBE, 0,
                         hello_spoof, 1700000000, 60, &why) != 0,
           "wrong type rejected");
     check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, real_ip + 1,
-                        0, hello_spoof, 1700000000, 60, &why) != 0,
+                        hello_spoof, 1700000000, 60, &why) != 0,
           "wrong real_ip rejected");
-    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0, 0,
+    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0,
                         probe_spoof, 1700000000, 60, &why) != 0,
           "wire source mismatch rejected");
     check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0,
-                        probe_spoof, hello_spoof, 1700000000, 60, &why) == 0,
-          "broker can accept HELLO with requested probe_spoof");
-    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0,
-                        hello_spoof, hello_spoof, 1700000000, 60, &why) != 0,
-          "wrong expected probe spoof rejected");
-    check(tg_msg_verify(&m, key, sizeof(key) - 1, TG_TYPE_HELLO, 0, 0,
                         hello_spoof, 1700000300, 60, &why) != 0,
           "expired timestamp rejected");
 
     uint8_t wrong_key[32];
     memset(wrong_key, 0x41, sizeof(wrong_key));
-    check(tg_msg_verify(&m, wrong_key, sizeof(wrong_key), TG_TYPE_HELLO, 0, 0,
+    check(tg_msg_verify(&m, wrong_key, sizeof(wrong_key), TG_TYPE_HELLO, 0,
                         hello_spoof, 1700000000, 60, &why) != 0,
           "wrong key rejected");
 
     struct tg_msg tampered = m;
     tampered.mac[0] ^= 1;
-    check(tg_msg_verify(&tampered, key, sizeof(key) - 1, TG_TYPE_HELLO, 0, 0,
+    check(tg_msg_verify(&tampered, key, sizeof(key) - 1, TG_TYPE_HELLO, 0,
                         hello_spoof, 1700000000, 60, &why) != 0,
           "tampered HMAC rejected");
 
-    // PROBE leg: source spoof is the inbound (GitHub) address.
+    // PROBE leg: any source is accepted on content, so this must validate
+    // without any preconfigured expected spoof IP.
     struct tg_msg p;
-    tg_msg_build(&p, TG_TYPE_PROBE, real_ip, probe_spoof, probe_spoof,
+    tg_msg_build(&p, TG_TYPE_PROBE, real_ip, probe_spoof,
                  1700000000ULL, 43, key, sizeof(key) - 1);
     check(tg_msg_verify(&p, key, sizeof(key) - 1, TG_TYPE_PROBE, real_ip,
-                        probe_spoof, probe_spoof, 1700000000, 60, &why) == 0,
-          "valid PROBE accepted by beacon with expected spoof");
+                        probe_spoof, 1700000000, 60, &why) == 0,
+          "valid PROBE accepted by content");
     check(tg_msg_verify(&p, key, sizeof(key) - 1, TG_TYPE_PROBE, real_ip,
-                        hello_spoof, probe_spoof, 1700000000, 60, &why) != 0,
-          "PROBE with unexpected spoof rejected");
-    check(tg_msg_verify(&p, key, sizeof(key) - 1, TG_TYPE_PROBE, real_ip, 0,
                         hello_spoof, 1700000000, 60, &why) != 0,
           "PROBE wire source mismatch rejected");
+    check(tg_msg_verify(&p, key, sizeof(key) - 1, TG_TYPE_PROBE, real_ip + 1,
+                        probe_spoof, 1700000000, 60, &why) != 0,
+          "PROBE wrong real_ip rejected");
 
-    struct tg_msg bad_probe;
-    tg_msg_build(&bad_probe, TG_TYPE_PROBE, real_ip, probe_spoof, hello_spoof,
+    // A different source IP is equally acceptable when the content is valid.
+    struct tg_msg p2;
+    uint32_t other_probe_spoof = inet_addr("140.82.113.9");
+    tg_msg_build(&p2, TG_TYPE_PROBE, real_ip, other_probe_spoof,
                  1700000000ULL, 44, key, sizeof(key) - 1);
-    check(tg_msg_verify(&bad_probe, key, sizeof(key) - 1, TG_TYPE_PROBE,
-                        real_ip, 0, probe_spoof, 1700000000, 60, &why) != 0,
-          "PROBE with differing src/probe spoof rejected");
+    check(tg_msg_verify(&p2, key, sizeof(key) - 1, TG_TYPE_PROBE, real_ip,
+                        other_probe_spoof, 1700000000, 60, &why) == 0,
+          "PROBE from another valid source accepted (no source pinning)");
 
     if (failures) {
         printf("%d test(s) failed\n", failures);

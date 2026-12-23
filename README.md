@@ -1,93 +1,84 @@
 # traceghost-bootstrap
 
 A two-node proof-of-concept for **first-contact bootstrap during a network
-shutdown**: an Iran-side node announces its real IP to an outside broker using
-one spoofed source address, and the broker replies with another spoofed source
-address. Both sides print only the verified pair:
+shutdown**, using range scanning and content-based authentication. There are
+no config files: everything is passed on the command line.
 
-```
-REAL_IP INBOUND_SPOOFED_IP
-```
+Each node tries a range of spoofed source addresses and accepts the other
+side's packets based only on the authenticated packet content. Each node prints
+`REAL_IP SPOOFED_IP` for the source spoofs it actually observes.
 
-This is the first-connection test only — there is no tunnel, relay, or data
-channel yet.
-
-## Asymmetric spoofing model
-
-The two legs use different spoofed sources, because the filters in each
-direction differ:
+## Flow
 
 ```
 Iran beacon (real R)                              Outside broker (NL)
-   HELLO  src = A  (e.g. Arvan CDN IP)  ---------->  capture udp/44444
-          dst = broker
-          payload: real_ip=R, probe_spoof_ip=G
-                                                          |
-   PROBE  dst = R:44445                  <----------  src = G  (e.g. GitHub IP)
-          payload: real_ip=R, src_spoof_ip=G, probe_spoof_ip=G
+  HELLO  src = A1..An (candidate egress spoofs) ---->  accept by HMAC/content
+         dst = broker                                  print:  R A_i
+         payload: real_ip=R, src_spoof=A_i
+                                                              |
+  PROBE  dst = R:44445                  <-------------  src = G1..Gm (candidate ingress spoofs)
+         payload: real_ip=R, src_spoof=G_j            print:  R G_j
+         print: R G_j
 ```
 
-- **`A` = `hello_spoof_ip`** — the Iran-side egress spoof. Example: an Arvan
-  CDN address that the path to the Netherlands broker permits. It is used
-  only as the source of the HELLO and is never printed as the result.
-- **`G` = `probe_spoof_ip`** — the inbound spoof the broker must use. Example:
-  a GitHub address that Iran's shutdown filter allows to reach the Iran node.
-  This is the spoofed IP in the printed pair.
-- The authenticated HELLO carries `probe_spoof_ip=G`, so the broker can reply
-  automatically without manual configuration. `--probe-spoof-ip` at the broker
-  is an optional override (and can be repeated to try several candidates).
-- The beacon rejects a PROBE whose source is not its configured
-  `probe_spoof_ip`, even if the HMAC is valid.
+- **Beacon `--range`** = candidate source IPs (IPs or CIDRs) to spoof on
+  outgoing HELLOs. Example: Arvan CDN ranges that may be allowed to reach the
+  Netherlands broker.
+- **Broker `--range`** = candidate source IPs (IPs or CIDRs) to spoof on
+  outgoing PROBEs. Example: GitHub ranges that may be allowed into Iran.
+- The broker accepts any HELLO whose HMAC, type, timestamp, and wire-source
+  binding verify — there is no preconfigured expected source. It prints
+  `R A_i`, which tells you which egress spoof actually reached the broker.
+- The beacon accepts any PROBE whose HMAC, type, real IP, and timestamp verify
+  — there is no `--probe-spoof-ip` and no expected-source pinning. It prints
+  `R G_j`, which tells you which ingress spoof actually reached Iran.
+- Both sides keep scanning ranges and printing newly observed pairs.
 
 ## Nodes
 
 | Binary | Where | Role |
 |---|---|---|
-| `tg-beacon` | Iran-side VPS | Sends HELLO from `hello_spoof_ip`; requests PROBE from `probe_spoof_ip`; verifies and prints `real_ip probe_spoof_ip`. |
-| `tg-broker` | Outside VPS (e.g. Netherlands) | Captures HELLO, verifies HMAC, learns real IP, automatically sends PROBE from the requested/configured `probe_spoof_ip`. |
+| `tg-beacon` | Iran-side VPS | Sweeps HELLO source candidates from `--range`; accepts and prints every valid PROBE pair from any source. |
+| `tg-broker` | Outside VPS (e.g. Netherlands) | Accepts valid HELLO by content, prints `R A_i`, then sweeps PROBE source candidates from `--range` toward `R`. |
 
 ## Wire protocol
 
-Every packet is a 72-byte UDP payload:
+Every packet is a 68-byte UDP payload:
 
 ```
-magic[8] = "TGBOOT02"
-type           u8   (1 = HELLO, 2 = PROBE)
-version        u8   (2)
-reserved       u16  (0)
-real_ip        u32  (network order — Iran node's real address)
-src_spoof_ip   u32  (network order — source IP actually on this packet)
-probe_spoof_ip u32  (network order — source IP for the PROBE leg)
-timestamp      u64  (network order — unix seconds)
-nonce          u64  (network order — random)
-mac[32]             HMAC-SHA256 over the preceding 40 bytes
+magic[8] = "TGBOOT03"
+type         u8   (1 = HELLO, 2 = PROBE)
+version      u8   (3)
+reserved     u16  (0)
+real_ip      u32  (network order — Iran node's real address)
+src_spoof_ip u32  (network order — source IP actually on this packet)
+timestamp    u64  (network order — unix seconds)
+nonce        u64  (network order — random)
+mac[32]           HMAC-SHA256 over the preceding 36 bytes
 ```
 
-- HELLO: `src_spoof_ip = A`, `probe_spoof_ip = G`.
-- PROBE: `src_spoof_ip = G`, `probe_spoof_ip = G`.
-- The receiver checks that the wire source IP equals the authenticated
-  `src_spoof_ip` field.
-- Timestamps outside `max_skew` are rejected, and the broker rate-limits
-  HELLOs per real IP.
+The receiver checks all of the content: magic, type, version, HMAC, timestamp
+skew, `real_ip` (for PROBE), and that the observed wire source IP equals the
+authenticated `src_spoof_ip` field. It does **not** require the source to be
+in a configured allowlist or match a particular spoof candidate. Whichever
+candidate makes it through the network is accepted.
 
 ## Preconditions (important)
 
 This tool tests the first hop; it cannot create reachability that does not
 exist:
 
-1. **HELLO must be able to leave Iran and reach the broker.** Source
-   `hello_spoof_ip` must be an address permitted by the Iranian egress filter
-   (for example, an Arvan CDN IP), and the broker IP must be reachable from
-   that path. If the shutdown blocks the broker purely by destination IP, no
-   source spoof will make HELLO arrive; that is outside this tool's scope.
-2. **PROBE must be allowed into Iran.** `probe_spoof_ip` must be an address
-   the Iranian ingress filter permits (for example, a GitHub IP). Use a
-   current, actually-whitelisted address — `140.82.112.3` is only an example
-   GitHub address.
+1. **HELLO must be able to leave Iran and reach the broker.** The `--range`
+   values on the beacon must include at least one source IP that the Iranian
+   egress path allows to reach the broker IPv4. If the shutdown blocks the
+   broker purely by destination IP, no source spoof will make HELLO arrive;
+   that is outside this tool's scope.
+2. **PROBE must be allowed into Iran.** The `--range` values on the broker
+   must include at least one source IP that the Iranian ingress filter allows.
+   Pick candidate CIDRs for an actually whitelisted service (e.g. GitHub
+   ranges if GitHub is whitelisted). The tool discovers which candidates work.
 3. **Both hosting providers must allow source address spoofing** (or at least
-   not drop your spoofed packets). This applies to both the Iran-side provider
-   (spoofing Arvan for HELLO) and the outside provider (spoofing GitHub for
-   PROBE).
+   not drop your spoofed packets).
 4. Run only on infrastructure you own or are explicitly authorized to test.
 
 ## Build
@@ -119,40 +110,92 @@ least 16 bytes.
 
 ## Run
 
+All settings are command-line flags. There are no `.conf` files.
+
 On the outside broker (Netherlands VPS):
 
 ```bash
-sudo ./tg-broker -c tg-broker.conf \
-    --key-file psk.hex \
-    --probe-spoof-ip 140.82.112.3
+sudo ./tg-broker \
+    --range 140.82.112.0/20 \
+    --range 140.82.113.0/24 \
+    --key-file psk.hex
 ```
 
 On the Iran-side node:
 
 ```bash
-sudo ./tg-beacon -c tg-beacon.conf \
-    --key-file psk.hex \
+sudo ./tg-beacon \
     --broker 198.51.100.10 \
     --real-ip 203.0.113.20 \
-    --hello-spoof-ip <ARVAN_CDN_IP> \
-    --probe-spoof-ip 140.82.112.3
+    --range <ARVAN_CDN_CIDR> \
+    --range <ARVAN_CDN_CIDR_2> \
+    --key-file psk.hex
 ```
 
-Replace the example addresses with your broker and Iran VPS addresses and the
-actual allowed Arvan CDN / GitHub IPs. If you omit `--probe-spoof-ip` at the
-broker, it uses the `probe_spoof_ip` requested by the beacon's authenticated
-HELLO. Repeat `--probe-spoof-ip` on the broker to try several candidate
-inbound spoofs in one run.
+Replace the example addresses/ranges with your broker and Iran VPS addresses
+and the actual candidate ranges you want to test. `--range` is repeatable and
+accepts either a single IPv4 address or a CIDR. CIDRs exclude the network and
+broadcast addresses (except `/31` and `/32`); overlapping ranges are
+deduplicated. The target cap is 262,144 addresses per process.
 
-Successful output on either side is exactly:
+Example output:
 
-```
-203.0.113.20 140.82.112.3
-```
+- Beacon (inbound candidates that arrived):
+  ```
+  203.0.113.20 140.82.112.5
+  203.0.113.20 140.82.112.9
+  ```
+- Broker (egress candidates that arrived):
+  ```
+  203.0.113.20 185.143.232.17
+  ```
 
-`tg-beacon` exits 0 after the first verified PROBE by default; add `--stay` to
-keep listening. `tg-broker` keeps running; add `--once` to exit after the first
-valid HELLO. Diagnostics go to stderr only with `--verbose`.
+## Common options
+
+### `tg-beacon`
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--broker <ip>` | required | Broker IPv4 address |
+| `--real-ip <ip>` | route lookup | Iran node's real IPv4 |
+| `--range <ip/cidr>` | required, repeatable | Candidate HELLO source spoofs |
+| `--hello-port <p>` | 44444 | Broker HELLO UDP port |
+| `--probe-port <p>` | 44445 | Local PROBE capture port |
+| `--sport <p>` | 443 | Spoofed UDP source port |
+| `--rate <pps>` | 500 | HELLO send rate; 0 = unlimited |
+| `--interval <secs>` | 1.0 | Pause between full range sweeps |
+| `--timeout <secs>` | 60 | Collect for this long; 0 = forever |
+| `--once` | off | Exit after the first verified pair |
+| `--max-skew <secs>` | 300 | Allowed timestamp skew |
+| `--iface <name>` | all | Capture interface |
+| `--key-file <file>` | `psk.hex` | Shared HMAC key file |
+| `-v` / `--verbose` | off | Diagnostics on stderr |
+
+Beacon exits 0 if at least one verified PROBE arrived before timeout, else 1.
+By default it prints every new pair and keeps collecting until timeout or
+Ctrl+C. `--once` restores first-hit exit.
+
+### `tg-broker`
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--range <ip/cidr>` | required, repeatable | Candidate PROBE source spoofs |
+| `--hello-port <p>` | 44444 | HELLO receive port |
+| `--probe-port <p>` | 44445 | PROBE destination port |
+| `--sport <p>` | 443 | Spoofed UDP source port |
+| `--rate <pps>` | 500 | PROBE send rate; 0 = unlimited |
+| `--probe-count <n>` | 1 | PROBEs per candidate per sweep |
+| `--min-interval-ms <ms>` | 1000 | Min time between sweeps for same real IP |
+| `--timeout <secs>` | 0 (forever) | Auto-exit after this long |
+| `--once` | off | Exit after first valid HELLO (after its sweep) |
+| `--max-skew <secs>` | 300 | Allowed timestamp skew |
+| `--iface <name>` | all | Capture interface |
+| `--key-file <file>` | `psk.hex` | Shared HMAC key file |
+| `-v` / `--verbose` | off | Diagnostics on stderr |
+
+The broker prints a pair for every new `(real_ip, hello_source_spoof)` it
+receives. It rate-limits full PROBE sweeps per real IP to avoid flooding when
+many HELLOs arrive. Use `--timeout` to stop it automatically, or Ctrl+C.
 
 ## Ports and filtering
 
@@ -169,29 +212,25 @@ The protocol and crypto tests need no privileges:
 make test
 ```
 
-A full end-to-end loopback test (adds 10.99.0.1/10.99.0.2 to `lo`, runs both
-binaries, checks asymmetric spoofing, broker-requested spoof handling, wrong
-source rejection, and wrong-key rejection) needs root:
+A full end-to-end loopback test (adds 10.99.0.1/10.99.0.2 to `lo`, scans two
+HELLO source candidates and a `/30` PROBE source CIDR, and checks wrong-key
+rejection) needs root:
 
 ```bash
 sudo bash tests/loopback_test.sh
 ```
 
-For a real two-host test, put the broker on the outside VPS and the beacon on
-the Iran-side VPS; the broker does not bind an IP, it only captures frames.
-
 ## Current limitations
 
-- Only UDP/IPv4, no fragmentation handling beyond avoiding it (payload is 72
-  bytes).
+- Only UDP/IPv4; payload is 68 bytes, no fragmentation handling.
+- Candidate ranges are capped at 262,144 addresses per process.
 - HMAC-SHA256 uses a pre-shared key on both nodes; it is authentication, not a
-  public-key signature. An Ed25519 upgrade would let the broker hold only a
-  public key.
-- One-way notification only: the broker assumes a sent PROBE may arrive; the
-  beacon's printed line is the actual proof of receipt. There is no ACK back
-  to the broker yet.
-- No replay cache beyond timestamp skew + per-real-IP rate limit.
-- No encryption; only HMAC authentication. The payload is IP addresses and
+  public-key signature.
+- No encryption; only HMAC authentication. Payload is IP addresses and
   metadata, not secrets.
-- `hello_spoof_ip` / `probe_spoof_ip` are configured IPv4 addresses, not CIDR
-  ranges; pick one concrete whitelisted address per leg.
+- No ACK from beacon to broker. The broker prints egress candidates it
+  observed; the beacon prints ingress candidates it observed. The two outputs
+  together show which spoofs worked in each direction.
+- No replay cache beyond timestamp skew + per-real-IP sweep rate limit.
+- Scanning sends one packet per candidate; with very large ranges and low
+  `--rate`, a full sweep can take a long time.
